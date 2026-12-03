@@ -12,7 +12,7 @@ Supports **PostgreSQL**, **MySQL**, and **SQLite**. Introspects tables, views, e
 
 - Multi-database: PostgreSQL, MySQL, SQLite
 - Multi-schema support (PostgreSQL)
-- Generates `#[derive(sqlx::FromRow)]` structs with `Serialize`, `Deserialize`, `PartialEq`, `Eq`
+- Generates `#[derive(sqlx::FromRow)]` structs with `Serialize`, `Deserialize`, `PartialEq`, and `Eq` when every field supports it (`f32`/`f64` columns don't)
 - PostgreSQL enums → `#[derive(sqlx::Type)]` enums
 - PostgreSQL composite types and domains
 - MySQL inline ENUM detection

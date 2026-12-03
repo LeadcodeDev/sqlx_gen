@@ -4,7 +4,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
 use crate::cli::{DatabaseKind, DomainStyle, TimeCrate};
-use crate::codegen::rust_type_name_for;
+use crate::codegen::{rust_type_is_eq, rust_type_name_for};
 use crate::introspect::{DomainInfo, SchemaInfo};
 use crate::typemap;
 
@@ -75,10 +75,21 @@ pub fn generate_domain_with_style(
         },
         DomainStyle::Newtype => {
             imports.insert("use serde::{Serialize, Deserialize};".to_string());
+            let eq = if rust_type_is_eq(
+                &rust_type.path,
+                db_kind,
+                schema_info,
+                type_overrides,
+                time_crate,
+            ) {
+                quote! { Eq, }
+            } else {
+                quote! {}
+            };
             quote! {
                 #[doc = #doc]
                 #[doc = #domain_doc]
-                #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+                #[derive(Debug, Clone, PartialEq, #eq Serialize, Deserialize, sqlx::Type)]
                 #[sqlx(transparent)]
                 pub struct #alias_name(pub #type_tokens);
             }
@@ -226,6 +237,22 @@ mod tests {
             "newtype must wrap the base type in a tuple struct, got:\n{}",
             code
         );
+    }
+
+    /// How many times `Eq` (the word, not `PartialEq`) appears in `code`.
+    fn eq_count(code: &str) -> usize {
+        code.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| *w == "Eq")
+            .count()
+    }
+
+    #[test]
+    fn test_newtype_eq_follows_base_type() {
+        let (code, _) = gen_newtype(&make_domain("email", "text"));
+        assert_eq!(eq_count(&code), 1, "text base, got:\n{}", code);
+        let (code, _) = gen_newtype(&make_domain("ratio", "float8"));
+        assert!(code.contains("PartialEq"));
+        assert_eq!(eq_count(&code), 0, "float8 base, got:\n{}", code);
     }
 
     #[test]

@@ -10,7 +10,7 @@ version = "0.5.9"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
-repository = "https://github.com/LeadcodeDev/sqlx-gen"
+repository = "https://github.com/LeadcodeDev/sqlx_gen"
 keywords = ["sqlx", "codegen", "postgres", "mysql", "sqlite"]
 categories = ["database", "development-tools"]
 

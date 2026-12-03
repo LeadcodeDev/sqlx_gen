@@ -92,6 +92,82 @@ pub fn rust_type_name_for(schema_info: &SchemaInfo, schema: &str, name: &str) ->
     }
 }
 
+/// Whether a generated item may derive `Eq` given the Rust types of its fields.
+///
+/// `Eq` is skipped when the user already asked for it via `--derives`, so it is
+/// never derived twice.
+pub(crate) fn should_derive_eq(extra_derives: &[String], all_fields_eq: bool) -> bool {
+    all_fields_eq && !extra_derives.iter().any(|d| d == "Eq")
+}
+
+/// Whether the generated Rust type `rust_path` implements `Eq`.
+///
+/// Floats are the only non-`Eq` types the type maps produce, so any `f32`/`f64`
+/// in the path (`f64`, `Option<f64>`, `Vec<f32>`, …) makes it non-`Eq`. A
+/// reference to a generated composite is `Eq` only if all of its fields are.
+/// Anything else — enums, `Decimal`, `serde_json::Value`, `--type-overrides`
+/// targets without floats in them — is assumed to be `Eq`.
+pub(crate) fn rust_type_is_eq(
+    rust_path: &str,
+    db_kind: DatabaseKind,
+    schema_info: &SchemaInfo,
+    type_overrides: &HashMap<String, String>,
+    time_crate: TimeCrate,
+) -> bool {
+    let ctx = EqCtx {
+        db_kind,
+        schema_info,
+        type_overrides,
+        time_crate,
+    };
+    ctx.path_is_eq(rust_path, &mut Vec::new())
+}
+
+struct EqCtx<'a> {
+    db_kind: DatabaseKind,
+    schema_info: &'a SchemaInfo,
+    type_overrides: &'a HashMap<String, String>,
+    time_crate: TimeCrate,
+}
+
+impl EqCtx<'_> {
+    /// `visiting` holds the composites currently being checked, so a
+    /// self-referencing composite cannot recurse forever.
+    fn path_is_eq(&self, rust_path: &str, visiting: &mut Vec<String>) -> bool {
+        rust_path
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|ident| !ident.is_empty())
+            .all(|ident| ident != "f32" && ident != "f64" && self.composite_is_eq(ident, visiting))
+    }
+
+    fn composite_is_eq(&self, ident: &str, visiting: &mut Vec<String>) -> bool {
+        let schema_info = self.schema_info;
+        let Some(composite) = schema_info
+            .composite_types
+            .iter()
+            .find(|c| rust_type_name_for(schema_info, &c.schema_name, &c.name) == ident)
+        else {
+            return true;
+        };
+        if visiting.iter().any(|v| v == ident) {
+            return true;
+        }
+        visiting.push(ident.to_string());
+        let eq = composite.fields.iter().all(|field| {
+            let rt = crate::typemap::map_column(
+                field,
+                self.db_kind,
+                schema_info,
+                self.type_overrides,
+                self.time_crate,
+            );
+            self.path_is_eq(&rt.path, visiting)
+        });
+        visiting.pop();
+        eq
+    }
+}
+
 /// Compute the schemas that must appear in PostgreSQL's `search_path` for
 /// the generated code to resolve every emitted unqualified `type_name`.
 ///
@@ -650,6 +726,61 @@ mod tests {
     use crate::introspect::{
         ColumnInfo, CompositeTypeInfo, DomainInfo, EnumInfo, SchemaInfo, TableInfo,
     };
+
+    // ========== rust_type_is_eq ==========
+
+    fn is_eq(path: &str, schema: &SchemaInfo) -> bool {
+        rust_type_is_eq(
+            path,
+            DatabaseKind::Postgres,
+            schema,
+            &HashMap::new(),
+            TimeCrate::Chrono,
+        )
+    }
+
+    fn eq_field(name: &str, udt_name: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.to_string(),
+            data_type: udt_name.to_string(),
+            udt_name: udt_name.to_string(),
+            schema_name: "public".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_rust_type_is_eq_floats() {
+        let schema = SchemaInfo::default();
+        assert!(!is_eq("f64", &schema));
+        assert!(!is_eq("f32", &schema));
+        assert!(!is_eq("Option<Vec<f64>>", &schema));
+        assert!(is_eq("Option<Vec<i64>>", &schema));
+        assert!(is_eq("Decimal", &schema));
+        // Only the whole identifier counts.
+        assert!(is_eq("my::f64ish", &schema));
+    }
+
+    #[test]
+    fn test_rust_type_is_eq_self_referencing_composite_terminates() {
+        let schema = SchemaInfo {
+            composite_types: vec![CompositeTypeInfo {
+                schema_name: "public".to_string(),
+                name: "node".to_string(),
+                fields: vec![eq_field("label", "text"), eq_field("next", "_node")],
+            }],
+            ..Default::default()
+        };
+        assert!(is_eq("Node", &schema));
+    }
+
+    #[test]
+    fn test_should_derive_eq() {
+        assert!(should_derive_eq(&[], true));
+        assert!(!should_derive_eq(&[], false));
+        assert!(!should_derive_eq(&["Eq".to_string()], true));
+        assert!(should_derive_eq(&["PartialOrd".to_string()], true));
+    }
     use std::collections::HashMap;
 
     // ========== is_rust_keyword ==========

@@ -6,7 +6,7 @@ use quote::{format_ident, quote};
 
 use crate::cli::{DatabaseKind, TimeCrate};
 use crate::codegen::naming::singularize;
-use crate::codegen::{imports_for_derives, is_rust_keyword};
+use crate::codegen::{imports_for_derives, is_rust_keyword, rust_type_is_eq, should_derive_eq};
 use crate::introspect::{SchemaInfo, TableInfo};
 use crate::typemap;
 
@@ -30,16 +30,27 @@ pub fn generate_struct(
     // Build derive list
     imports.insert("use serde::{Serialize, Deserialize};".to_string());
     imports.insert("use sqlx_gen::SqlxGen;".to_string());
-    let mut derive_tokens = vec![
-        quote! { Debug },
-        quote! { Clone },
-        quote! { PartialEq },
-        quote! { Eq },
+    let mut derive_tokens = vec![quote! { Debug }, quote! { Clone }, quote! { PartialEq }];
+    let all_fields_eq = table.columns.iter().all(|col| {
+        let rust_type =
+            resolve_column_type(col, db_kind, table, schema_info, type_overrides, time_crate);
+        rust_type_is_eq(
+            &rust_type.path,
+            db_kind,
+            schema_info,
+            type_overrides,
+            time_crate,
+        )
+    });
+    if should_derive_eq(extra_derives, all_fields_eq) {
+        derive_tokens.push(quote! { Eq });
+    }
+    derive_tokens.extend([
         quote! { Serialize },
         quote! { Deserialize },
         quote! { sqlx::FromRow },
         quote! { SqlxGen },
-    ];
+    ]);
     for d in extra_derives {
         let ident = format_ident!("{}", d);
         derive_tokens.push(quote! { #ident });
@@ -471,6 +482,191 @@ mod tests {
     }
 
     // --- derives ---
+
+    /// How many times `Eq` (the word, not `PartialEq`) appears in `code`.
+    fn eq_count(code: &str) -> usize {
+        code.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| *w == "Eq")
+            .count()
+    }
+
+    fn composite(name: &str, fields: Vec<ColumnInfo>) -> crate::introspect::CompositeTypeInfo {
+        crate::introspect::CompositeTypeInfo {
+            schema_name: "public".to_string(),
+            name: name.to_string(),
+            fields,
+        }
+    }
+
+    #[test]
+    fn test_derives_eq_when_all_fields_are_eq() {
+        let table = make_table(
+            "users",
+            vec![
+                make_col("id", "int4", false),
+                make_col("name", "text", true),
+                make_col("balance", "numeric", false),
+            ],
+        );
+        assert_eq!(eq_count(&gen(&table)), 1);
+    }
+
+    #[test]
+    fn test_no_eq_with_float_column() {
+        let table = make_table(
+            "points",
+            vec![
+                make_col("id", "int4", false),
+                make_col("x", "float8", false),
+            ],
+        );
+        let code = gen(&table);
+        assert!(code.contains("PartialEq"));
+        assert_eq!(eq_count(&code), 0, "got:\n{}", code);
+    }
+
+    #[test]
+    fn test_no_eq_with_nullable_float_array_column() {
+        let table = make_table("samples", vec![make_col("values", "_float4", true)]);
+        let code = gen(&table);
+        assert!(code.contains("Option<Vec<f32>>"));
+        assert_eq!(eq_count(&code), 0, "got:\n{}", code);
+    }
+
+    #[test]
+    fn test_no_eq_with_float_domain_column() {
+        let schema = SchemaInfo {
+            domains: vec![crate::introspect::DomainInfo {
+                schema_name: "public".to_string(),
+                name: "ratio".to_string(),
+                base_type: "float8".to_string(),
+            }],
+            ..Default::default()
+        };
+        let table = make_table("stats", vec![make_col("r", "ratio", false)]);
+        let (code, _) = gen_with(
+            &table,
+            &schema,
+            DatabaseKind::Postgres,
+            &[],
+            &HashMap::new(),
+        );
+        assert_eq!(eq_count(&code), 0, "got:\n{}", code);
+    }
+
+    #[test]
+    fn test_no_eq_with_column_of_composite_nesting_a_float() {
+        let schema = SchemaInfo {
+            composite_types: vec![
+                composite("coords", vec![make_col("lat", "float8", false)]),
+                composite("place", vec![make_col("at", "coords", false)]),
+            ],
+            ..Default::default()
+        };
+        let table = make_table("visits", vec![make_col("where", "_place", false)]);
+        let (code, _) = gen_with(
+            &table,
+            &schema,
+            DatabaseKind::Postgres,
+            &[],
+            &HashMap::new(),
+        );
+        assert_eq!(eq_count(&code), 0, "got:\n{}", code);
+    }
+
+    #[test]
+    fn test_eq_with_column_of_eq_composite_and_enum() {
+        let schema = SchemaInfo {
+            composite_types: vec![composite("address", vec![make_col("city", "text", false)])],
+            enums: vec![crate::introspect::EnumInfo {
+                schema_name: "public".to_string(),
+                name: "status".to_string(),
+                variants: vec!["on".to_string()],
+                default_variant: None,
+            }],
+            ..Default::default()
+        };
+        let table = make_table(
+            "users",
+            vec![
+                make_col("addr", "address", false),
+                make_col("st", "status", false),
+            ],
+        );
+        let (code, _) = gen_with(
+            &table,
+            &schema,
+            DatabaseKind::Postgres,
+            &[],
+            &HashMap::new(),
+        );
+        assert_eq!(eq_count(&code), 1, "got:\n{}", code);
+    }
+
+    #[test]
+    fn test_no_eq_with_mysql_double_and_sqlite_real() {
+        let mut col = make_col("x", "double", false);
+        col.data_type = "double".to_string();
+        let table = make_table("measures", vec![col]);
+        let (code, _) = gen_with(
+            &table,
+            &SchemaInfo::default(),
+            DatabaseKind::Mysql,
+            &[],
+            &HashMap::new(),
+        );
+        assert_eq!(eq_count(&code), 0, "mysql, got:\n{}", code);
+
+        let table = make_table("readings", vec![make_col("x", "REAL", false)]);
+        let (code, _) = gen_with(
+            &table,
+            &SchemaInfo::default(),
+            DatabaseKind::Sqlite,
+            &[],
+            &HashMap::new(),
+        );
+        assert_eq!(eq_count(&code), 0, "sqlite, got:\n{}", code);
+    }
+
+    #[test]
+    fn test_type_override_decides_eq() {
+        let table = make_table("points", vec![make_col("x", "float8", false)]);
+        let mut overrides = HashMap::new();
+        overrides.insert("float8".to_string(), "Decimal".to_string());
+        let (code, _) = gen_with(
+            &table,
+            &SchemaInfo::default(),
+            DatabaseKind::Postgres,
+            &[],
+            &overrides,
+        );
+        assert_eq!(eq_count(&code), 1, "override to Decimal, got:\n{}", code);
+
+        let table = make_table("docs", vec![make_col("v", "jsonb", false)]);
+        let mut overrides = HashMap::new();
+        overrides.insert("jsonb".to_string(), "Vec<f64>".to_string());
+        let (code, _) = gen_with(
+            &table,
+            &SchemaInfo::default(),
+            DatabaseKind::Postgres,
+            &[],
+            &overrides,
+        );
+        assert_eq!(eq_count(&code), 0, "override to Vec<f64>, got:\n{}", code);
+    }
+
+    #[test]
+    fn test_explicit_eq_derive_is_not_duplicated() {
+        let table = make_table("users", vec![make_col("id", "int4", false)]);
+        let (code, _) = gen_with(
+            &table,
+            &SchemaInfo::default(),
+            DatabaseKind::Postgres,
+            &["Eq".to_string()],
+            &HashMap::new(),
+        );
+        assert_eq!(eq_count(&code), 1, "got:\n{}", code);
+    }
 
     #[test]
     fn test_default_derives() {

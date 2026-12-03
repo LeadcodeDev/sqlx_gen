@@ -6,7 +6,9 @@ use quote::{format_ident, quote};
 
 use crate::cli::{DatabaseKind, TimeCrate};
 use crate::codegen::naming::singularize;
-use crate::codegen::{imports_for_derives, is_rust_keyword, rust_type_name_for};
+use crate::codegen::{
+    imports_for_derives, is_rust_keyword, rust_type_is_eq, rust_type_name_for, should_derive_eq,
+};
 use crate::introspect::{CompositeTypeInfo, SchemaInfo};
 use crate::typemap;
 
@@ -45,16 +47,26 @@ pub fn generate_composite(
 
     imports.insert("use serde::{Serialize, Deserialize};".to_string());
     imports.insert("use sqlx_gen::SqlxGen;".to_string());
-    let mut derive_tokens = vec![
-        quote! { Debug },
-        quote! { Clone },
-        quote! { PartialEq },
-        quote! { Eq },
+    let mut derive_tokens = vec![quote! { Debug }, quote! { Clone }, quote! { PartialEq }];
+    let all_fields_eq = composite.fields.iter().all(|col| {
+        let rust_type = typemap::map_column(col, db_kind, schema_info, type_overrides, time_crate);
+        rust_type_is_eq(
+            &rust_type.path,
+            db_kind,
+            schema_info,
+            type_overrides,
+            time_crate,
+        )
+    });
+    if should_derive_eq(extra_derives, all_fields_eq) {
+        derive_tokens.push(quote! { Eq });
+    }
+    derive_tokens.extend([
         quote! { Serialize },
         quote! { Deserialize },
         quote! { sqlx::Type },
         quote! { SqlxGen },
-    ];
+    ]);
     for d in extra_derives {
         let ident = format_ident!("{}", d);
         derive_tokens.push(quote! { #ident });
@@ -339,6 +351,54 @@ mod tests {
     }
 
     // --- derives ---
+
+    /// How many times `Eq` (the word, not `PartialEq`) appears in `code`.
+    fn eq_count(code: &str) -> usize {
+        code.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| *w == "Eq")
+            .count()
+    }
+
+    #[test]
+    fn test_derives_eq_when_all_fields_are_eq() {
+        let c = make_composite("address", vec![make_field("city", "text", false)]);
+        assert_eq!(eq_count(&gen(&c)), 1);
+    }
+
+    #[test]
+    fn test_no_eq_with_float_field() {
+        let c = make_composite("geo_point", vec![make_field("x", "float8", true)]);
+        let code = gen(&c);
+        assert!(code.contains("PartialEq"));
+        assert_eq!(eq_count(&code), 0, "got:\n{}", code);
+    }
+
+    #[test]
+    fn test_no_eq_with_nested_float_composite() {
+        let inner = make_composite("coords", vec![make_field("lat", "float8", false)]);
+        let outer = make_composite("place", vec![make_field("at", "coords", false)]);
+        let schema = SchemaInfo {
+            composite_types: vec![inner, outer.clone()],
+            ..Default::default()
+        };
+        let (tokens, _) = generate_composite(
+            &outer,
+            DatabaseKind::Postgres,
+            &schema,
+            &[],
+            &HashMap::new(),
+            TimeCrate::Chrono,
+        );
+        let code = parse_and_format(&tokens).unwrap();
+        assert_eq!(eq_count(&code), 0, "got:\n{}", code);
+    }
+
+    #[test]
+    fn test_explicit_eq_derive_is_not_duplicated() {
+        let c = make_composite("address", vec![make_field("city", "text", false)]);
+        let (code, _) = gen_with(&c, &["Eq".to_string()], &HashMap::new());
+        assert_eq!(eq_count(&code), 1, "got:\n{}", code);
+    }
 
     #[test]
     fn test_default_derives() {

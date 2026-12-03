@@ -5,7 +5,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
 use crate::cli::DatabaseKind;
-use crate::codegen::{imports_for_derives, rust_type_name_for};
+use crate::codegen::{imports_for_derives, rust_type_name_for, should_derive_eq};
 use crate::introspect::{EnumInfo, SchemaInfo};
 
 /// Detect two SQL enum variants that collapse to the same Rust identifier after
@@ -78,16 +78,17 @@ pub fn generate_enum_with_schema(
 
     imports.insert("use serde::{Serialize, Deserialize};".to_string());
     imports.insert("use sqlx_gen::SqlxGen;".to_string());
-    let mut derive_tokens = vec![
-        quote! { Debug },
-        quote! { Clone },
-        quote! { PartialEq },
-        quote! { Eq },
+    let mut derive_tokens = vec![quote! { Debug }, quote! { Clone }, quote! { PartialEq }];
+    // Unit variants only, so the enum itself is always `Eq`.
+    if should_derive_eq(extra_derives, true) {
+        derive_tokens.push(quote! { Eq });
+    }
+    derive_tokens.extend([
         quote! { Serialize },
         quote! { Deserialize },
         quote! { sqlx::Type },
         quote! { SqlxGen },
-    ];
+    ]);
     // Use the standard `#[derive(Default)] + #[default]` pattern (stable since
     // 1.62) when a default variant exists, instead of hand-rolling an impl.
     if enum_info.default_variant.is_some() {
@@ -406,6 +407,26 @@ mod tests {
     }
 
     // --- derives ---
+
+    /// How many times `Eq` (the word, not `PartialEq`) appears in `code`.
+    fn eq_count(code: &str) -> usize {
+        code.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| *w == "Eq")
+            .count()
+    }
+
+    #[test]
+    fn test_enum_derives_eq_once() {
+        let e = make_enum("status", vec!["a"]);
+        assert_eq!(eq_count(&gen(&e, DatabaseKind::Postgres)), 1);
+        let (code, _) = gen_with_derives(&e, DatabaseKind::Postgres, &["Eq".to_string()]);
+        assert_eq!(
+            eq_count(&code),
+            1,
+            "-D Eq must not duplicate Eq, got:\n{}",
+            code
+        );
+    }
 
     #[test]
     fn test_default_derives() {
